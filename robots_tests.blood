@@ -1,0 +1,99 @@
+namespace sitemap
+
+priv const SAMPLE: str = """
+    # Example robots.txt
+    User-agent: *
+    Disallow: /admin/
+    Disallow: /search
+    Allow: /admin/help
+    Disallow: /*.pdf$
+
+    User-agent: Googlebot
+    User-agent: bingbot/2.0
+    Disallow: /private
+    Allow: /
+
+    Sitemap: https://example.com/sitemap.xml
+    Sitemap: https://example.com/news-sitemap.xml
+    Crawl-delay: 10
+    Noindex: /x
+    """
+
+priv fn allowed(r: Robots, agent: str, path: str) -> bool {
+    r.check(agent, path).allowed
+}
+
+test "parse_robots reads groups, rules and sitemaps" {
+    let r: Robots = parse_robots(SAMPLE)
+    assert r.groups.len() == 2
+    assert r.groups[0].agents == ["*"]
+    assert r.groups[0].rules.len() == 4
+    assert r.groups[1].agents == ["googlebot", "bingbot"]
+    assert r.sitemaps == ["https://example.com/sitemap.xml", "https://example.com/news-sitemap.xml"]
+    // Crawl-delay is known and silent; Noindex is not part of the standard.
+    assert r.warnings == ["line 16: unknown field `noindex`, ignored"]
+}
+
+test "the longest match wins and Allow wins a tie" {
+    let r: Robots = parse_robots(SAMPLE)
+    assert !allowed(r, "*", "/admin/users")
+    assert allowed(r, "*", "/admin/help")
+    assert allowed(r, "*", "/admin/helpdesk")
+    assert !allowed(r, "*", "/search?q=x")
+    assert !allowed(r, "*", "/searching")
+    assert allowed(r, "*", "/about")
+    let tie: Robots = parse_robots("User-agent: *\nDisallow: /page\nAllow: /page\n")
+    assert allowed(tie, "*", "/page")
+    let verdict: Verdict = r.check("*", "/admin/users")
+    assert verdict.rule == .Some(Rule { kind: .Disallow, pattern: "/admin/", line: 3 })
+}
+
+test "wildcards and end anchors" {
+    let r: Robots = parse_robots(SAMPLE)
+    assert !allowed(r, "*", "/files/report.pdf")
+    assert allowed(r, "*", "/files/report.pdf?download=1")
+    assert pattern_matches("/*/edit", "/posts/12/edit")
+    assert pattern_matches("/a*b*c", "/aXXbYYc/more")
+    assert !pattern_matches("/a*b*c", "/aXXbYY")
+    assert pattern_matches("/exact$", "/exact")
+    assert !pattern_matches("/exact$", "/exact/")
+    assert pattern_matches("*", "/anything")
+    assert pattern_matches("/*$", "/")
+}
+
+test "a named agent uses its own group and ignores the star group" {
+    let r: Robots = parse_robots(SAMPLE)
+    assert allowed(r, "Googlebot", "/admin/users")
+    assert !allowed(r, "googlebot", "/private/notes")
+    assert !allowed(r, "Bingbot", "/private")
+    assert r.rules_for("Googlebot/2.1").matched == "googlebot"
+    // An agent with no group of its own falls back to `*`.
+    assert r.rules_for("DuckDuckBot").matched == "*"
+    assert !allowed(r, "DuckDuckBot", "/admin/users")
+}
+
+test "groups for the same agent merge, and an agent with no group may crawl everything" {
+    let r: Robots = parse_robots("User-agent: a\nDisallow: /x\n\nUser-agent: b\nDisallow: /y\n\nUser-agent: a\nDisallow: /z\n")
+    assert !allowed(r, "a", "/x")
+    assert !allowed(r, "a", "/z")
+    assert allowed(r, "a", "/y")
+    assert allowed(r, "c", "/x")
+}
+
+test "edge cases: empty disallow, rules before a group, missing colon, BOM and robots.txt itself" {
+    let r: Robots = parse_robots("\u{feff}Disallow: /early\nUser-agent: *\nDisallow:\njunk line\n")
+    assert allowed(r, "*", "/anything")
+    assert allowed(r, "*", "/early")
+    assert r.warnings == ["line 1: `disallow` before any user-agent, ignored", "line 4: no `field: value`, ignored"]
+    let all: Robots = robots_disallow_all()
+    assert !allowed(all, "*", "/")
+    assert !allowed(all, "Googlebot", "/x")
+    assert allowed(all, "*", "/robots.txt")
+    assert allowed(robots_allow_all(), "*", "/admin")
+}
+
+test "CRLF line endings and comments after values" {
+    let r: Robots = parse_robots("User-agent: *\r\nDisallow: /tmp # scratch\r\nSitemap: https://example.com/s.xml\r\n")
+    assert !allowed(r, "*", "/tmp/a")
+    assert r.sitemaps == ["https://example.com/s.xml"]
+}

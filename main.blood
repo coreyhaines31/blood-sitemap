@@ -1,0 +1,11 @@
+/// blood-sitemap: checks robots.txt and sitemap.xml, and generates sitemaps.
+namespace sitemap
+
+/// The program entry. Cleartext `http://` and private addresses are allowed, so the tool can
+/// check a local or staging site as well as a public one.
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        run(args)
+    }
+}

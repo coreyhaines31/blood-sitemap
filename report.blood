@@ -1,0 +1,81 @@
+/// Turning a `Report` into readable text or JSON.
+namespace sitemap
+
+/// A short label for a problem code, shown in the text report.
+pub fn problem_label(kind: str) -> str {
+    if kind == "robots_unreachable" {
+        "ROBOTS.TXT"
+    } else if kind == "sitemap_unreachable" || kind == "sitemap_invalid" || kind == "sitemap_empty" || kind == "sitemap_nested_index" {
+        "SITEMAP"
+    } else if kind == "url_invalid" {
+        "INVALID URL"
+    } else if kind == "url_other_host" {
+        "OTHER HOST"
+    } else if kind == "url_blocked" {
+        "BLOCKED"
+    } else if kind == "url_status" {
+        "BAD STATUS"
+    } else if kind == "url_noindex" {
+        "NOINDEX"
+    } else if kind == "missing_from_sitemap" {
+        "NOT IN SITEMAP"
+    } else {
+        std.text.ascii_upper_str(kind).clone()
+    }
+}
+
+/// `s` followed by spaces up to `width` bytes, and always at least one.
+pub fn pad_end(s: str, width: u64) -> str {
+    let fill: u64 = if s.len() < width { width - s.len() } else { 1 }
+    "${s}${std.text.repeat(" ", fill)}"
+}
+
+pub fn plural(n: u64, one: str, many: str) -> str {
+    if n == 1 { "1 ${one}" } else { "${n} ${many}" }
+}
+
+/// The report as text for a terminal or a CI log.
+pub fn render_text(r: Report) -> str {
+    let out: str = "blood-sitemap check ${r.site} (user agent: ${r.agent})\n\n"
+    out.push("robots.txt  ${r.robots_url}: ${r.robots_status}\n")
+    for s in r.sitemaps {
+        let what: str = if s.kind == "index" {
+            "index of ${plural(s.entries, "sitemap", "sitemaps")}"
+        } else if s.kind == "urlset" {
+            plural(s.entries, "URL", "URLs")
+        } else {
+            "could not be read"
+        }
+        out.push("sitemap     ${s.url}: ${what}\n")
+    }
+    out.push("pages       ${r.listed} listed, ${r.ok} OK\n")
+    if r.crawled > 0 {
+        let more: str = if r.crawl_truncated { " (stopped at the page limit)" } else { "" }
+        out.push("crawl       ${plural(r.crawled, "page", "pages")} fetched${more}\n")
+    }
+    if !r.notes.is_empty() {
+        out.push("\nNotes\n")
+        for n in r.notes {
+            out.push("  - ${n}\n")
+        }
+    }
+    if r.problems.is_empty() {
+        out.push("\nNo problems found.\n")
+        return out
+    }
+    out.push("\nProblems (${r.problems.len()})\n")
+    for p in r.problems {
+        let label: str = pad_end(problem_label(p.kind), 16)
+        out.push("  ${label}${p.url}\n")
+        out.push("  ${std.text.repeat(" ", 16)}${p.detail}\n")
+    }
+    out.push("\n${plural(r.problems.len(), "problem", "problems")} found.\n")
+    out
+}
+
+/// The report as pretty-printed JSON.
+pub fn render_json(r: Report) -> str {
+    let raw: str = std.json.encode(r)
+    let pretty: str = std.json.format_pretty(raw) ?? raw
+    "${pretty}\n"
+}

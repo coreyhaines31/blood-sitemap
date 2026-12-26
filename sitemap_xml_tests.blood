@@ -1,0 +1,66 @@
+namespace sitemap
+
+priv const URLSET: str = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+            xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+      <url>
+        <loc>https://example.com/</loc>
+        <lastmod>2026-12-01</lastmod>
+      </url>
+      <url>
+        <loc>
+          https://example.com/search?q=a&amp;page=2
+        </loc>
+        <image:image><image:loc>https://example.com/photo.jpg</image:loc></image:image>
+      </url>
+      <!-- <url><loc>https://example.com/commented-out</loc></url> -->
+      <url><loc><![CDATA[https://example.com/cdata?a=1&b=2]]></loc></url>
+      <url><loc></loc></url>
+    </urlset>
+    """
+
+priv const INDEX: str = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <sitemap><loc>https://example.com/sitemap-pages.xml</loc></sitemap>
+      <sitemap><loc>https://example.com/sitemap-posts.xml</loc><lastmod>2026-12-01</lastmod></sitemap>
+    </sitemapindex>
+    """
+
+priv fn parse_error(text: str) -> str {
+    try {
+        let _ = parse_sitemap(text)?
+        "<parsed>"
+    } catch {
+        e => e.detail,
+    }
+}
+
+test "parse_sitemap reads page locs, decodes entities and CDATA, and skips extensions" {
+    let doc: SitemapDoc = parse_sitemap(URLSET)?
+    assert doc.kind == .UrlSet
+    assert doc.locs == ["https://example.com/", "https://example.com/search?q=a&page=2", "https://example.com/cdata?a=1&b=2"]
+}
+
+test "parse_sitemap reads a sitemap index" {
+    let doc: SitemapDoc = parse_sitemap(INDEX)?
+    assert doc.kind == .Index
+    assert doc.locs == ["https://example.com/sitemap-pages.xml", "https://example.com/sitemap-posts.xml"]
+}
+
+test "parse_sitemap refuses HTML, broken XML and other roots" {
+    assert parse_error("<html><body>Not found</body></html>") == "root element is <html>, not <urlset> or <sitemapindex>"
+    assert parse_error("").contains("no <urlset>")
+    assert parse_error("<urlset><url><loc>a</loc></url").starts_with("not well-formed XML")
+}
+
+test "render_sitemap escapes and round-trips through parse_sitemap" {
+    let urls: Vec<str> = ["https://example.com/", "https://example.com/a?x=1&y=<2>", "https://example.com/caf\u{e9}/'q'"]
+    let text: str = render_sitemap(urls)
+    assert text.contains("<loc>https://example.com/a?x=1&amp;y=&lt;2&gt;</loc>")
+    assert text.contains("caf\u{e9}/&apos;q&apos;")
+    assert text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
+    let back: SitemapDoc = parse_sitemap(text)?
+    assert back.locs == urls
+}

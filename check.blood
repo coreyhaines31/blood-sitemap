@@ -1,0 +1,243 @@
+/// The `check` and `robots` commands: fetch robots.txt and the sitemaps, test every listed URL,
+/// optionally crawl, and collect what is wrong.
+namespace sitemap
+
+/// One thing the report flags. Any problem makes the run exit 1.
+@derive(Eq, Show, std.Json)
+pub struct Problem {
+    /// A stable code such as `url_status` or `missing_from_sitemap` (see the README).
+    pub kind: str,
+    pub url: str,
+    pub detail: str,
+}
+
+/// One sitemap file the check read.
+@derive(Eq, Show, std.Json)
+pub struct SitemapSummary {
+    pub url: str,
+    /// `urlset`, `index`, or `error`.
+    pub kind: str,
+    /// URLs it lists: pages for a urlset, child sitemaps for an index.
+    pub entries: u64,
+}
+
+/// Everything `check` found.
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub site: str,
+    pub agent: str,
+    pub robots_url: str,
+    /// `found`, `missing` (4xx, so everything is allowed) or `unreachable` (so nothing is).
+    pub robots_status: str,
+    pub sitemaps: Vec<SitemapSummary>,
+    /// Distinct page URLs the sitemaps list.
+    pub listed: u64,
+    /// Listed URLs that were fetched and answered 2xx with nothing wrong.
+    pub ok: u64,
+    /// Pages fetched by `--crawl`, 0 without it.
+    pub crawled: u64,
+    pub crawl_truncated: bool,
+    pub problems: Vec<Problem>,
+    /// Things worth knowing that are not problems, such as ignored robots.txt lines.
+    pub notes: Vec<str>,
+}
+
+pub struct CheckOptions {
+    pub site: str,
+    pub agent: str = "*",
+    /// Sitemaps to read instead of the ones robots.txt names.
+    pub sitemaps: Vec<str> = [],
+    pub crawl: bool = false,
+    pub limit: u64 = 100,
+    /// Listed URLs to fetch at most; the rest are counted but not fetched.
+    pub max_urls: u64 = 1000,
+}
+
+/// How robots.txt was read.
+pub struct RobotsFetch {
+    pub url: str,
+    pub status: str,
+    pub robots: Robots,
+    /// Why it couldn't be read, when `status` is `unreachable`.
+    pub error: str,
+}
+
+/// Fetches and parses `origin`'s robots.txt, following up to 5 redirects. A 4xx means no rules;
+/// a 5xx, a network error or too many redirects means everything is blocked (RFC 9309 section
+/// 2.3.1).
+pub fn fetch_robots(origin: Url) -> RobotsFetch needs { http.Client } {
+    let url: str = "${origin.origin()}/robots.txt"
+    let page: Page = fetch_following(url)
+    if page.is_ok() {
+        RobotsFetch { url, status: "found", robots: parse_robots(page.body), error: "" }
+    } else if page.status >= 400 && page.status <= 499 {
+        RobotsFetch { url, status: "missing", robots: robots_allow_all(), error: "" }
+    } else {
+        RobotsFetch { url, status: "unreachable", robots: robots_disallow_all(), error: page.outcome() }
+    }
+}
+
+priv fn problem(mut report: Report, kind: str, url: str, detail: str) {
+    report.problems.push(Problem { kind: kind.clone(), url: url.clone(), detail: detail.clone() })
+}
+
+/// Reads one sitemap file, recording it in the report. Returns its document if it parsed.
+priv fn read_sitemap(mut report: Report, url: str) -> Option<SitemapDoc> needs { http.Client } {
+    let page: Page = fetch_following(url)
+    if !page.is_ok() {
+        report.sitemaps.push(SitemapSummary { url: url.clone(), kind: "error", entries: 0 })
+        problem(mut report, "sitemap_unreachable", url, page.outcome())
+        return .None
+    }
+    match (try parse_sitemap(page.body)) {
+        .Ok(doc) => {
+            let kind: str = if doc.kind == .Index { "index" } else { "urlset" }
+            report.sitemaps.push(SitemapSummary { url: url.clone(), kind, entries: doc.locs.len() })
+            if doc.locs.is_empty() { problem(mut report, "sitemap_empty", url, "lists no URLs") }
+            .Some(doc)
+        },
+        .Err(e) => {
+            report.sitemaps.push(SitemapSummary { url: url.clone(), kind: "error", entries: 0 })
+            problem(mut report, "sitemap_invalid", url, e.detail)
+            .None
+        },
+    }
+}
+
+/// Runs the whole check. Only a bad `--site` URL fails; everything else is a problem in the
+/// report.
+pub fn run_check(opts: CheckOptions) -> Report needs { http.Client } fails { UsageError } {
+    let .Some(site) = parse_url(opts.site) else { fail UsageError { detail: "not an absolute http(s) URL: ${opts.site}" } }
+    let rf: RobotsFetch = fetch_robots(site)
+    let report: Report = Report {
+        site: site.text(), agent: opts.agent.clone(), robots_url: rf.url.clone(), robots_status: rf.status.clone(),
+        sitemaps: [], listed: 0, ok: 0, crawled: 0, crawl_truncated: false, problems: [], notes: [],
+    }
+    if rf.status == "unreachable" {
+        problem(mut report, "robots_unreachable", rf.url, "${rf.error}; crawlers treat the whole site as blocked")
+    } else if rf.status == "missing" {
+        report.notes.push("no robots.txt (${rf.url}); every path is allowed")
+    }
+    for w in rf.robots.warnings {
+        report.notes.push("robots.txt ${w}")
+    }
+
+    // Which sitemaps to read: the ones asked for, else robots.txt's, else /sitemap.xml.
+    let roots: Vec<str> = opts.sitemaps.clone()
+    if roots.is_empty() {
+        roots = rf.robots.sitemaps.clone()
+        if roots.is_empty() {
+            let guess: str = "${site.origin()}/sitemap.xml"
+            report.notes.push("robots.txt names no sitemap; trying ${guess}")
+            roots.push(guess)
+        }
+    }
+
+    // Page URLs, normalized and deduplicated, in the order the sitemaps list them.
+    let pages: Vec<str> = []
+    let listed: Set<str> = Set.new()
+    for root in roots {
+        let .Some(doc) = read_sitemap(mut report, root) else { continue }
+        let files: Vec<str> = []
+        if doc.kind == .Index {
+            for child in doc.locs {
+                let .Some(cd) = read_sitemap(mut report, child) else { continue }
+                if cd.kind == .Index {
+                    problem(mut report, "sitemap_nested_index", child, "a sitemap index inside a sitemap index is not allowed; not followed")
+                    continue
+                }
+                for loc in cd.locs { files.push(loc.clone()) }
+            }
+        } else {
+            for loc in doc.locs { files.push(loc.clone()) }
+        }
+        for loc in files {
+            let .Some(u) = parse_url(loc) else {
+                problem(mut report, "url_invalid", loc, "not an absolute http(s) URL")
+                continue
+            }
+            if listed.insert(u.text()) {
+                pages.push(u.text())
+            } else {
+                report.notes.push("listed more than once: ${u.text()}")
+            }
+        }
+    }
+    report.listed = pages.len()
+
+    let fetched: u64 = 0
+    let over_limit: u64 = 0
+    for p in pages {
+        let .Some(u) = parse_url(p) else { continue }
+        if !same_origin(u, site) {
+            problem(mut report, "url_other_host", p, "not on ${site.origin()}; sitemaps may only list URLs on their own site")
+            continue
+        }
+        let verdict: Verdict = rf.robots.check(opts.agent, u.path)
+        if !verdict.allowed {
+            problem(mut report, "url_blocked", p, blocked_detail(verdict, opts.agent))
+            continue
+        }
+        if fetched >= opts.max_urls {
+            over_limit += 1
+            continue
+        }
+        fetched += 1
+        let page: Page = fetch(p)
+        if !page.is_ok() {
+            let detail: str = if page.status >= 300 && page.status <= 399 && !page.location.is_empty() {
+                "${page.outcome()} redirect to ${page.location}; list the final URL instead"
+            } else {
+                page.outcome()
+            }
+            problem(mut report, "url_status", p, detail)
+            continue
+        }
+        let noindex: bool = page.is_html() && page_noindex(page, scan_html(page.body)) || robots_directive_noindex(page.x_robots_tag)
+        if noindex {
+            problem(mut report, "url_noindex", p, "the page asks not to be indexed (robots meta tag or X-Robots-Tag)")
+            continue
+        }
+        report.ok += 1
+    }
+    if over_limit > 0 {
+        report.notes.push("${over_limit} listed URLs were not fetched (--max-urls ${opts.max_urls}); raise it to check them")
+    }
+
+    if opts.crawl {
+        let result: CrawlResult = crawl(site, rf.robots, opts.agent, opts.limit)
+        report.crawled = result.pages.len()
+        report.crawl_truncated = result.truncated
+        if result.truncated {
+            report.notes.push("the crawl stopped at --limit ${opts.limit} pages; raise it to crawl further")
+        }
+        for cp in result.pages {
+            if cp.indexable && !listed.contains(cp.url) {
+                let via: str = if cp.found_on.is_empty() { "the start page" } else { "linked from ${cp.found_on}" }
+                problem(mut report, "missing_from_sitemap", cp.url, "found by crawling (${via}) but not in any sitemap")
+            }
+        }
+    }
+    report
+}
+
+/// `robots.txt line 3 (*): Disallow: /private`.
+pub fn blocked_detail(v: Verdict, agent: str) -> str {
+    match v.rule {
+        .Some(rule) => {
+            let word: str = if rule.kind == .Allow { "Allow" } else { "Disallow" }
+            if rule.line == 0 {
+                "robots.txt could not be fetched, so everything is blocked"
+            } else {
+                "blocked for ${agent} by robots.txt line ${rule.line}: ${word}: ${rule.pattern}"
+            }
+        },
+        .None => "blocked by robots.txt",
+    }
+}
+
+/// A command line or URL the tool can't use. The run exits 2.
+@derive(Eq, Show)
+pub struct UsageError {
+    pub detail: str,
+}

@@ -1,0 +1,299 @@
+/// End-to-end tests: the real command line against the local fixture server.
+namespace sitemap
+
+priv const PAGE_HOME: str = """
+    <html><body>
+      <a href="/about">About</a>
+      <a href="/blog/">Blog</a>
+      <a href="https://elsewhere.test/">Off-site</a>
+    </body></html>
+    """
+
+/// A site with nothing wrong: robots.txt points at an index, the index at one urlset, and the
+/// crawl finds exactly the listed pages.
+priv fn healthy_site() -> FixtureSite {
+    let s: FixtureSite = fixture_site()
+    fixture_add(mut s, "/robots.txt", "200 OK", "text/plain", "User-agent: *\nDisallow: /admin/\nSitemap: {{base}}/sitemap_index.xml\n")
+    fixture_xml(mut s, "/sitemap_index.xml", """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <sitemap><loc>{{base}}/sitemap-pages.xml</loc></sitemap>
+        </sitemapindex>
+        """)
+    fixture_xml(mut s, "/sitemap-pages.xml", """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc>{{base}}/</loc></url>
+          <url><loc>{{base}}/about</loc></url>
+          <url><loc>{{base}}/blog/</loc></url>
+        </urlset>
+        """)
+    fixture_html(mut s, "/", PAGE_HOME)
+    fixture_html(mut s, "/about", "<a href=\"/\">Home</a> <a href=\"/admin/\">Admin</a>")
+    fixture_html(mut s, "/blog/", "<a href=\"../about#team\">About</a>")
+    s
+}
+
+/// A site with one of every problem.
+priv fn broken_site() -> FixtureSite {
+    let s: FixtureSite = fixture_site()
+    fixture_add(mut s, "/robots.txt", "200 OK", "text/plain", """
+        User-agent: *
+        Disallow: /private/
+        Sitemap: {{base}}/sitemap_index.xml
+        Sitemap: {{base}}/missing-sitemap.xml
+        """)
+    fixture_xml(mut s, "/sitemap_index.xml", """
+        <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <sitemap><loc>{{base}}/sitemap-pages.xml</loc></sitemap>
+          <sitemap><loc>{{base}}/nested-index.xml</loc></sitemap>
+          <sitemap><loc>{{base}}/not-xml.xml</loc></sitemap>
+        </sitemapindex>
+        """)
+    fixture_xml(mut s, "/nested-index.xml", "<sitemapindex><sitemap><loc>{{base}}/deeper.xml</loc></sitemap></sitemapindex>")
+    fixture_html(mut s, "/not-xml.xml", "<html><body>Oops</body></html>")
+    fixture_xml(mut s, "/sitemap-pages.xml", """
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc>{{base}}/</loc></url>
+          <url><loc>{{base}}/gone</loc></url>
+          <url><loc>{{base}}/old</loc></url>
+          <url><loc>{{base}}/private/report</loc></url>
+          <url><loc>{{base}}/draft</loc></url>
+          <url><loc>{{base}}/feed</loc></url>
+          <url><loc>https://other.test/page</loc></url>
+          <url><loc>/relative</loc></url>
+          <url><loc>{{base}}/</loc></url>
+        </urlset>
+        """)
+    fixture_html(mut s, "/", "<a href=\"/unlisted\">Unlisted</a> <a href=\"/draft\">Draft</a> <a href=\"/private/report\">Private</a>")
+    fixture_add_with(mut s, "/old", "301 Moved Permanently", "text/html", "Location: {{base}}/new", "")
+    fixture_html(mut s, "/new", "new")
+    fixture_html(mut s, "/draft", "<meta name=\"robots\" content=\"noindex\"> draft")
+    fixture_add_with(mut s, "/feed", "200 OK", "application/rss+xml", "X-Robots-Tag: noindex", "<rss/>")
+    fixture_html(mut s, "/unlisted", "<a href=\"/\">Home</a>")
+    fixture_add(mut s, "/private/report", "200 OK", "text/html", "secret")
+    s
+}
+
+priv fn kinds_of(r: Report) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in r.problems { out.push("${p.kind} ${p.url}") }
+    out
+}
+
+test "check passes a healthy site, with and without crawling" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty, std.sys.MemFs } {
+        let plain: CliRun = run_cli_against(healthy_site(), ["check", "{{base}}"])?
+        assert plain.code == 0
+        assert plain.out.contains("robots.txt  ${plain.base}/robots.txt: found")
+        assert plain.out.contains("sitemap     ${plain.base}/sitemap_index.xml: index of 1 sitemap")
+        assert plain.out.contains("sitemap     ${plain.base}/sitemap-pages.xml: 3 URLs")
+        assert plain.out.contains("pages       3 listed, 3 OK")
+        assert plain.out.ends_with("No problems found.\n")
+
+        let crawled: CliRun = run_cli_against(healthy_site(), ["check", "{{base}}/", "--crawl", "--json"])?
+        assert crawled.code == 0
+        let r: Report = std.json.decode<Report>(crawled.out)?
+        assert r.listed == 3 && r.ok == 3
+        // `/`, `/about` and `/blog/`; `/admin/` is blocked and the off-site link is ignored.
+        assert r.crawled == 3
+        assert r.problems == []
+    }
+}
+
+test "check flags every kind of sitemap and URL problem and exits 1" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty, std.sys.MemFs } {
+        let run1: CliRun = run_cli_against(broken_site(), ["check", "{{base}}", "--crawl", "--json"])?
+        assert run1.code == 1
+        let b: str = run1.base
+        let r: Report = std.json.decode<Report>(run1.out)?
+        assert kinds_of(r) == [
+            "sitemap_nested_index ${b}/nested-index.xml",
+            "sitemap_invalid ${b}/not-xml.xml",
+            "url_invalid /relative",
+            "sitemap_unreachable ${b}/missing-sitemap.xml",
+            "url_status ${b}/gone",
+            "url_status ${b}/old",
+            "url_blocked ${b}/private/report",
+            "url_noindex ${b}/draft",
+            "url_noindex ${b}/feed",
+            "url_other_host https://other.test/page",
+            "missing_from_sitemap ${b}/unlisted",
+        ]
+        assert r.listed == 7 && r.ok == 1
+        assert r.notes.contains("listed more than once: ${b}/")
+        assert r.problems[5].detail == "HTTP 301 redirect to ${b}/new; list the final URL instead"
+        assert r.problems[6].detail == "blocked for * by robots.txt line 2: Disallow: /private/"
+        assert r.problems[3].detail == "HTTP 404"
+        assert r.problems[10].detail == "found by crawling (linked from ${b}/) but not in any sitemap"
+
+        let text: CliRun = run_cli_against(broken_site(), ["check", "{{base}}"])?
+        assert text.code == 1
+        assert text.out.contains("  BAD STATUS      ${text.base}/gone\n                  HTTP 404\n")
+        assert text.out.ends_with("10 problems found.\n")
+    }
+}
+
+test "check obeys the chosen user agent's robots.txt group" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty, std.sys.MemFs } {
+        let s: FixtureSite = fixture_site()
+        fixture_add(mut s, "/robots.txt", "200 OK", "text/plain", "User-agent: *\nAllow: /\n\nUser-agent: Googlebot\nDisallow: /beta\n")
+        fixture_xml(mut s, "/sitemap.xml", "<urlset><url><loc>{{base}}/beta</loc></url></urlset>")
+        fixture_html(mut s, "/beta", "beta")
+        let star: CliRun = run_cli_against(s, ["check", "{{base}}"])?
+        assert star.code == 0
+        assert star.out.contains("robots.txt names no sitemap; trying ${star.base}/sitemap.xml")
+        let google: CliRun = run_cli_against(s, ["check", "{{base}}", "--agent", "Googlebot"])?
+        assert google.code == 1
+        assert google.out.contains("blocked for Googlebot by robots.txt line 5: Disallow: /beta")
+    }
+}
+
+test "a missing robots.txt allows everything and an unreachable one blocks everything" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty, std.sys.MemFs } {
+        let missing: FixtureSite = fixture_site()
+        fixture_xml(mut missing, "/sitemap.xml", "<urlset><url><loc>{{base}}/</loc></url></urlset>")
+        fixture_html(mut missing, "/", "home")
+        let m: CliRun = run_cli_against(missing, ["check", "{{base}}", "--json"])?
+        assert m.code == 0
+        let mr: Report = std.json.decode<Report>(m.out)?
+        assert mr.robots_status == "missing" && mr.ok == 1
+
+        let down: FixtureSite = fixture_site()
+        fixture_add(mut down, "/robots.txt", "503 Service Unavailable", "text/plain", "busy")
+        fixture_xml(mut down, "/sitemap.xml", "<urlset><url><loc>{{base}}/</loc></url></urlset>")
+        fixture_html(mut down, "/", "home")
+        let d: CliRun = run_cli_against(down, ["check", "{{base}}", "--json"])?
+        assert d.code == 1
+        let dr: Report = std.json.decode<Report>(d.out)?
+        assert dr.robots_status == "unreachable"
+        assert kinds_of(dr) == ["robots_unreachable ${d.base}/robots.txt", "url_blocked ${d.base}/"]
+        assert dr.problems[0].detail == "HTTP 503; crawlers treat the whole site as blocked"
+    }
+}
+
+test "check follows redirects for robots.txt and sitemap files" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty, std.sys.MemFs } {
+        let s: FixtureSite = fixture_site()
+        fixture_add_with(mut s, "/robots.txt", "301 Moved Permanently", "text/plain", "Location: {{base}}/live/robots.txt", "")
+        fixture_add(mut s, "/live/robots.txt", "200 OK", "text/plain", "User-agent: *\nDisallow: /tmp/\nSitemap: {{base}}/sitemap.xml\n")
+        fixture_add_with(mut s, "/sitemap.xml", "302 Found", "text/plain", "Location: {{base}}/live/sitemap.xml", "")
+        fixture_xml(mut s, "/live/sitemap.xml", "<urlset><url><loc>{{base}}/</loc></url><url><loc>{{base}}/tmp/x</loc></url></urlset>")
+        fixture_html(mut s, "/", "home")
+        let got: CliRun = run_cli_against(s, ["check", "{{base}}", "--json"])?
+        let r: Report = std.json.decode<Report>(got.out)?
+        assert r.robots_status == "found"
+        assert r.sitemaps == [SitemapSummary { url: "${got.base}/sitemap.xml", kind: "urlset", entries: 2 }]
+        assert kinds_of(r) == ["url_blocked ${got.base}/tmp/x"]
+        assert got.code == 1
+    }
+}
+
+test "check reads only the sitemaps given with --sitemap and caps fetches with --max-urls" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty, std.sys.MemFs } {
+        let s: FixtureSite = fixture_site()
+        fixture_add(mut s, "/robots.txt", "200 OK", "text/plain", "Sitemap: {{base}}/broken.xml\n")
+        fixture_xml(mut s, "/good.xml", "<urlset><url><loc>{{base}}/a</loc></url><url><loc>{{base}}/b</loc></url><url><loc>{{base}}/c</loc></url></urlset>")
+        fixture_html(mut s, "/a", "a")
+        fixture_html(mut s, "/b", "b")
+        let got: CliRun = run_cli_against(s, ["check", "{{base}}", "--sitemap={{base}}/good.xml", "--max-urls", "2", "--json"])?
+        assert got.code == 0
+        let r: Report = std.json.decode<Report>(got.out)?
+        assert r.sitemaps.len() == 1 && r.listed == 3 && r.ok == 2
+        assert r.notes == ["1 listed URLs were not fetched (--max-urls 2); raise it to check them"]
+    }
+}
+
+test "robots reports rules and path verdicts, exiting 1 when a path is blocked" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty, std.sys.MemFs } {
+        let blocked: CliRun = run_cli_against(broken_site(), ["robots", "{{base}}", "--path", "/private/x", "--path", "{{base}}/blog?x=1"])?
+        assert blocked.code == 1
+        assert blocked.out.contains("user agent *, group: *\n")
+        assert blocked.out.contains("  line 2: Disallow: /private/\n")
+        assert blocked.out.contains("  BLOCKED  /private/x  Disallow: /private/ (line 2)\n")
+        assert blocked.out.contains("  allowed  /blog?x=1\n")
+        assert blocked.out.contains("Sitemaps\n  ${blocked.base}/sitemap_index.xml\n  ${blocked.base}/missing-sitemap.xml\n")
+
+        let fine: CliRun = run_cli_against(broken_site(), ["robots", "{{base}}", "--path", "/about", "--json"])?
+        assert fine.code == 0
+        let r: RobotsReport = std.json.decode<RobotsReport>(fine.out)?
+        assert r.status == "found" && r.group == "*"
+        assert r.paths == [PathVerdict { path: "/about", allowed: true, rule: "" }]
+        assert r.rules == [RuleOut { kind: "disallow", pattern: "/private/", line: 2 }]
+    }
+}
+
+test "generate --crawl writes the indexable same-host pages it finds" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty, std.sys.MemFs } {
+        let all: CliRun = run_cli_against(healthy_site(), ["generate", "--crawl", "{{base}}/"])?
+        assert all.code == 0
+        let doc: SitemapDoc = parse_sitemap(all.out)?
+        assert doc.locs == ["${all.base}/", "${all.base}/about", "${all.base}/blog/"]
+        assert all.err == "skipped 1 URL blocked by robots.txt for *\n"
+
+        // The noindex draft is crawled but left out, and the redirect is followed.
+        let s: FixtureSite = broken_site()
+        fixture_html(mut s, "/unlisted", "<a href=\"/old\">Old</a> <a href=\"/gone\">Gone</a>")
+        let mixed: CliRun = run_cli_against(s, ["generate", "--crawl", "{{base}}", "--output", "/sitemap.xml"])?
+        assert mixed.code == 1
+        let written: SitemapDoc = parse_sitemap(std.sys.Fs.read_text("/sitemap.xml")?)?
+        assert written.locs == ["${mixed.base}/", "${mixed.base}/unlisted", "${mixed.base}/new"]
+        assert mixed.err.contains("broken link: ${mixed.base}/gone answered HTTP 404 (linked from ${mixed.base}/unlisted)\n")
+        assert mixed.err.contains("wrote 3 URLs to /sitemap.xml\n")
+
+        let capped: CliRun = run_cli_against(healthy_site(), ["generate", "--crawl", "{{base}}", "--limit", "2"])?
+        assert capped.code == 0
+        assert parse_sitemap(capped.out)?.locs.len() == 2
+        assert capped.err.contains("stopped at --limit 2 pages; the sitemap may be incomplete\n")
+    }
+}
+
+test "generate --urls normalizes, deduplicates and reports bad lines" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty, std.sys.MemFs } {
+        std.sys.write_text("/urls.txt", "# pages\nHTTPS://Example.com\nhttps://example.com/\nhttps://example.com/a?x=1&y=2#frag\n\nnot-a-url\n")?
+        let got: CliRun = run_cli_against(fixture_site(), ["generate", "--urls", "/urls.txt"])?
+        assert got.code == 1
+        assert got.err == "line 6: not an absolute http(s) URL, skipped: not-a-url\n"
+        assert got.out.contains("<loc>https://example.com/a?x=1&amp;y=2</loc>")
+        assert parse_sitemap(got.out)?.locs == ["https://example.com/", "https://example.com/a?x=1&y=2"]
+
+        std.sys.write_text("/clean.txt", "https://example.com/\n")?
+        let clean: CliRun = run_cli_against(fixture_site(), ["generate", "--urls=/clean.txt"])?
+        assert clean.code == 0
+    }
+}
+
+test "usage errors exit 2 with a message" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty, std.sys.MemFs } {
+        let none: CliRun = run_cli_against(fixture_site(), [])?
+        assert none.code == 2 && none.out.contains("Usage:")
+        let help: CliRun = run_cli_against(fixture_site(), ["--help"])?
+        assert help.code == 0 && help.out.contains("Exit status: 0 no problems")
+        let cases: Vec<Vec<str>> = [
+            ["check"],
+            ["check", "example.com"],
+            ["check", "{{base}}", "--limit", "0"],
+            ["check", "{{base}}", "--bogus"],
+            ["robots"],
+            ["generate"],
+            ["generate", "--urls", "/a", "--crawl", "{{base}}"],
+            ["generate", "--urls", "/does-not-exist"],
+            ["deploy", "{{base}}"],
+        ]
+        for c in cases {
+            let r: CliRun = run_cli_against(fixture_site(), c)?
+            assert r.code == 2
+            assert r.err.starts_with("blood-sitemap: ")
+        }
+    }
+}

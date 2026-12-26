@@ -1,0 +1,79 @@
+/// A polite same-origin crawler: breadth first from one URL, obeying robots.txt, up to a page
+/// limit.
+namespace sitemap
+
+/// One page the crawler fetched.
+@derive(Eq, Show, std.Json)
+pub struct CrawledPage {
+    pub url: str,
+    pub status: u16,
+    /// 2xx HTML that does not ask to stay out of the index: a page a sitemap should list.
+    pub indexable: bool,
+    /// The first page that linked here, empty for the start page.
+    pub found_on: str,
+}
+
+@derive(Eq, Show)
+pub struct CrawlResult {
+    pub pages: Vec<CrawledPage>,
+    /// Same-origin URLs the crawler skipped because robots.txt blocks them.
+    pub blocked: Vec<str>,
+    /// True when the page limit stopped the crawl with URLs still queued.
+    pub truncated: bool,
+}
+
+/// Whether `page` asks search engines to leave it out of the index.
+pub fn page_noindex(page: Page, info: PageInfo) -> bool {
+    info.noindex || robots_directive_noindex(page.x_robots_tag)
+}
+
+/// Crawls same-origin pages from `start`, fetching at most `limit` of them. Links are taken from
+/// `<a href>` and `<area href>` on HTML pages, and same-origin redirects are followed.
+pub fn crawl(start: Url, robots: Robots, agent: str, limit: u64) -> CrawlResult needs { http.Client } {
+    let result: CrawlResult = CrawlResult { pages: [], blocked: [], truncated: false }
+    let queue: Vec<str> = [start.text()]
+    let found_on: Vec<str> = [""]
+    let seen: Set<str> = Set.new()
+    seen.insert(start.text())
+    let next: u64 = 0
+    while next < queue.len() {
+        let url_text: str = queue[next].clone()
+        let from: str = found_on[next].clone()
+        next += 1
+        let .Some(u) = parse_url(url_text) else { continue }
+        if !robots.check(agent, u.path).allowed {
+            result.blocked.push(url_text)
+            continue
+        }
+        if result.pages.len() >= limit {
+            result.truncated = true
+            break
+        }
+        let page: Page = fetch(url_text)
+        let links: Vec<str> = []
+        let indexable: bool = false
+        if page.is_ok() && page.is_html() {
+            let info: PageInfo = scan_html(page.body)
+            indexable = !page_noindex(page, info)
+            let base: Url = match info.base {
+                .Some(b) => resolve(u, b) ?? u.clone(),
+                .None => u.clone(),
+            }
+            for href in info.links {
+                if resolve(base, href) is .Some(link) { links.push(link.text()) }
+            }
+        } else if page.status >= 300 && page.status <= 399 && !page.location.is_empty() {
+            if resolve(u, page.location) is .Some(link) { links.push(link.text()) }
+        }
+        for link in links {
+            let .Some(lu) = parse_url(link) else { continue }
+            if !same_origin(lu, start) { continue }
+            if seen.insert(link.clone()) {
+                queue.push(link.clone())
+                found_on.push(url_text.clone())
+            }
+        }
+        result.pages.push(CrawledPage { url: url_text, status: page.status, indexable, found_on: from })
+    }
+    result
+}

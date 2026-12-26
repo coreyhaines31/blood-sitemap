@@ -1,0 +1,65 @@
+namespace sitemap
+
+priv fn url_text(text: str) -> str {
+    match parse_url(text) {
+        .Some(u) => u.text(),
+        .None => "<none>",
+    }
+}
+
+priv fn resolved(base: str, href: str) -> str {
+    let .Some(b) = parse_url(base) else { return "<bad base>" }
+    match resolve(b, href) {
+        .Some(u) => u.text(),
+        .None => "<none>",
+    }
+}
+
+test "parse_url normalizes case, default ports, empty paths and fragments" {
+    assert url_text("HTTPS://Example.COM") == "https://example.com/"
+    assert url_text("http://example.com:80/a") == "http://example.com/a"
+    assert url_text("https://example.com:443/a") == "https://example.com/a"
+    assert url_text("http://127.0.0.1:8080/a?b=1#top") == "http://127.0.0.1:8080/a?b=1"
+    assert url_text("https://example.com?q=1") == "https://example.com/?q=1"
+    // Path case is significant and stays as written.
+    assert url_text("https://example.com/Blog/") == "https://example.com/Blog/"
+}
+
+test "parse_url refuses non-http schemes, userinfo and bad ports" {
+    assert url_text("ftp://example.com/") == "<none>"
+    assert url_text("/relative") == "<none>"
+    assert url_text("https://user@example.com/") == "<none>"
+    assert url_text("http://example.com:0/") == "<none>"
+    assert url_text("http://example.com:70000/") == "<none>"
+    assert url_text("http://:80/") == "<none>"
+}
+
+test "parse_url removes dot segments but keeps the query" {
+    assert url_text("https://example.com/a/./b/../c") == "https://example.com/a/c"
+    assert url_text("https://example.com/a/b/..") == "https://example.com/a/"
+    assert url_text("https://example.com/../x?y=../z") == "https://example.com/x?y=../z"
+}
+
+test "resolve handles absolute, root, relative, query and scheme-relative links" {
+    let page: str = "https://example.com/blog/post.html?x=1"
+    assert resolved(page, "/about") == "https://example.com/about"
+    assert resolved(page, "other.html") == "https://example.com/blog/other.html"
+    assert resolved(page, "../pricing") == "https://example.com/pricing"
+    assert resolved(page, "?page=2") == "https://example.com/blog/post.html?page=2"
+    assert resolved(page, "#comments") == "https://example.com/blog/post.html?x=1"
+    assert resolved(page, "//cdn.example.com/a.js") == "https://cdn.example.com/a.js"
+    assert resolved(page, "https://other.test/x#y") == "https://other.test/x"
+    assert resolved(page, "mailto:hi@example.com") == "<none>"
+    assert resolved(page, "javascript:void(0)") == "<none>"
+    assert resolved(page, "tel:+15555550100") == "<none>"
+}
+
+test "same_origin compares scheme, host and port" {
+    let .Some(a) = parse_url("http://127.0.0.1:8080/a") else { assert false; return }
+    let .Some(b) = parse_url("http://127.0.0.1:8080/b") else { assert false; return }
+    let .Some(c) = parse_url("http://127.0.0.1:8081/a") else { assert false; return }
+    let .Some(d) = parse_url("https://127.0.0.1:8080/a") else { assert false; return }
+    assert same_origin(a, b)
+    assert !same_origin(a, c)
+    assert !same_origin(a, d)
+}

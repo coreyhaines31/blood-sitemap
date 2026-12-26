@@ -1,0 +1,47 @@
+namespace sitemap
+
+priv const PAGE: str = """
+    <!DOCTYPE html>
+    <html><head>
+      <base href="https://example.com/docs/">
+      <META NAME="Robots" CONTENT="index, follow">
+      <script>var s = '<a href="/from-script">';</script>
+      <style>a[href="/from-style"] { color: red }</style>
+    </head><body>
+      <!-- <a href="/commented">old</a> -->
+      <a href="/about">About</a>
+      <A HREF='pricing?plan=pro&amp;seats=5'>Pricing</A>
+      <a class=nav href=/blog>Blog</a>
+      <a name="anchor-only">no href</a>
+      <map><area shape="rect" href="/map-target"></map>
+      <a href = "mailto:hi@example.com" >Mail</a>
+    </body></html>
+    """
+
+test "scan_html finds links and base, skipping comments, scripts and styles" {
+    let info: PageInfo = scan_html(PAGE)
+    assert info.links == ["/about", "pricing?plan=pro&seats=5", "/blog", "/map-target", "mailto:hi@example.com"]
+    assert info.base == .Some("https://example.com/docs/")
+    assert !info.noindex
+}
+
+test "scan_html sees noindex in robots meta tags" {
+    assert scan_html("<meta name=\"robots\" content=\"noindex, follow\">").noindex
+    assert scan_html("<meta content='none' name='googlebot'>").noindex
+    assert !scan_html("<meta name=\"description\" content=\"noindex\">").noindex
+    assert !scan_html("<meta name=\"robots\" content=\"noarchive\">").noindex
+}
+
+test "robots_directive_noindex reads X-Robots-Tag values" {
+    assert robots_directive_noindex("noindex")
+    assert robots_directive_noindex("googlebot: noindex")
+    assert robots_directive_noindex("noarchive, NoIndex")
+    assert !robots_directive_noindex("nofollow, noarchive")
+}
+
+test "scan_html survives truncated markup" {
+    assert scan_html("<a href=\"/x").links == ["/x"]
+    assert scan_html("<").links == []
+    assert scan_html("<!-- never closed <a href=/y>").links == []
+    assert scan_html("<script>never closed <a href=/z>").links == []
+}

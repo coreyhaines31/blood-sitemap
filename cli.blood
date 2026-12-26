@@ -1,0 +1,356 @@
+/// Command-line parsing and the three commands. `run` returns the exit status: 0 when nothing is
+/// wrong, 1 when the run found a problem, 2 for a usage error.
+namespace sitemap
+
+pub const VERSION: str = "0.1.0"
+
+pub const USAGE: str = """
+    blood-sitemap checks robots.txt and sitemap.xml, and generates sitemaps.
+
+    Usage:
+      blood-sitemap check SITE [--agent UA] [--sitemap URL]... [--crawl] [--limit N] [--max-urls N] [--json]
+      blood-sitemap robots SITE [--agent UA] [--path PATH]... [--json]
+      blood-sitemap generate (--urls FILE | --crawl URL) [--limit N] [--agent UA] [--output FILE]
+
+    Commands:
+      check     Read robots.txt and the sitemaps it names (or /sitemap.xml), follow a sitemap
+                index one level down, and fetch every listed URL. Flags URLs that fail, redirect,
+                are blocked by robots.txt, are noindex, or are on another host. With --crawl,
+                also crawls the site and flags pages missing from the sitemap.
+      robots    Show the robots.txt rules for a user agent, and whether each --path is blocked.
+      generate  Write a sitemap.xml from a list of URLs (one per line, # for comments, - for
+                stdin) or by crawling same-host pages from a start URL.
+
+    Options:
+      --agent UA      robots.txt user agent to obey (default *)
+      --sitemap URL   sitemap to check instead of the ones robots.txt names (repeatable)
+      --crawl         check: also crawl the site; generate: crawl from this URL
+      --limit N       most pages to fetch while crawling (default 100)
+      --max-urls N    most sitemap URLs to fetch in check (default 1000)
+      --path PATH     path to test against robots.txt (repeatable)
+      --urls FILE     generate: read URLs from FILE (- for stdin)
+      --output FILE   generate: write the sitemap to FILE instead of stdout
+      --json          print the report as JSON
+      -h, --help      show this help
+      --version       show the version
+
+    Exit status: 0 no problems, 1 problems found, 2 usage or input error.
+
+    """
+
+/// The parsed command line.
+priv struct Args {
+    command: str,
+    operand: str,
+    agent: str,
+    sitemaps: Vec<str>,
+    paths: Vec<str>,
+    crawl: bool,
+    crawl_url: str,
+    urls_file: str,
+    output: str,
+    limit: u64,
+    max_urls: u64,
+    json: bool,
+}
+
+priv fn parse_count(flag: str, value: str) -> u64 fails { UsageError } {
+    let n: u64 = std.num.parse_u64(value) ?? fail UsageError { detail: "${flag} needs a whole number, got `${value}`" }
+    if n == 0 { fail UsageError { detail: "${flag} must be at least 1" } }
+    n
+}
+
+priv fn parse_args(argv: Vec<str>) -> Args fails { UsageError } {
+    let a: Args = Args {
+        command: "", operand: "", agent: "*", sitemaps: [], paths: [], crawl: false, crawl_url: "",
+        urls_file: "", output: "", limit: 100, max_urls: 1000, json: false,
+    }
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg: str = argv[i].clone()
+        i += 1
+        // `--flag=value` and `--flag value` both work.
+        let (flag, inline): (str, Option<str>) = if arg.starts_with("--") && arg.contains("=") {
+            let eq: u64 = index_of(arg, "=") ?? 0
+            let name: str = arg[0..eq].clone()
+            let given: str = arg[(eq + 1)..].clone()
+            (name, .Some(given))
+        } else {
+            (arg.clone(), .None)
+        }
+        let takes_value: bool = flag == "--agent" || flag == "--sitemap" || flag == "--path" || flag == "--limit" || flag == "--max-urls" || flag == "--urls" || flag == "--output"
+            || (flag == "--crawl" && a.command == "generate")
+        let value: str = ""
+        if takes_value {
+            value = match inline {
+                .Some(v) => v,
+                .None => {
+                    if i >= argv.len() { fail UsageError { detail: "${flag} needs a value" } }
+                    i += 1
+                    argv[i - 1].clone()
+                },
+            }
+        } else if inline is .Some(_) {
+            fail UsageError { detail: "${flag} takes no value" }
+        }
+        if flag == "--agent" {
+            if agent_token(value).is_empty() { fail UsageError { detail: "--agent needs a product token such as Googlebot or *" } }
+            a.agent = value
+        } else if flag == "--sitemap" {
+            a.sitemaps.push(value)
+        } else if flag == "--path" {
+            a.paths.push(value)
+        } else if flag == "--limit" {
+            a.limit = parse_count(flag, value)?
+        } else if flag == "--max-urls" {
+            a.max_urls = parse_count(flag, value)?
+        } else if flag == "--urls" {
+            a.urls_file = value
+        } else if flag == "--output" {
+            a.output = value
+        } else if flag == "--crawl" {
+            a.crawl = true
+            a.crawl_url = value
+        } else if flag == "--json" {
+            a.json = true
+        } else if flag == "-h" || flag == "--help" {
+            a.command = "help"
+            return a
+        } else if flag == "--version" {
+            a.command = "version"
+            return a
+        } else if flag.starts_with("-") && flag != "-" {
+            fail UsageError { detail: "unknown option ${flag}" }
+        } else if a.command.is_empty() {
+            a.command = flag
+        } else if a.operand.is_empty() {
+            a.operand = flag
+        } else {
+            fail UsageError { detail: "unexpected argument `${flag}`" }
+        }
+    }
+    a
+}
+
+priv fn out(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("blood-sitemap: could not write the report (${kind})"),
+    }
+}
+
+/// Runs the command line `argv` (without the program name) and returns the exit status.
+pub fn run(argv: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Fs } {
+    try {
+        let a: Args = parse_args(argv)?
+        if a.command == "help" || a.command.is_empty() {
+            out(USAGE)
+            return if a.command.is_empty() { 2 } else { 0 }
+        }
+        if a.command == "version" {
+            out("blood-sitemap ${VERSION}\n")
+            return 0
+        }
+        if a.command == "check" {
+            return run_check_command(a)?
+        }
+        if a.command == "robots" {
+            return run_robots_command(a)?
+        }
+        if a.command == "generate" {
+            return run_generate_command(a)?
+        }
+        fail UsageError { detail: "unknown command `${a.command}`; try check, robots or generate" }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-sitemap: ${e.detail}\nRun `blood-sitemap --help` for usage.")
+            2
+        },
+    }
+}
+
+priv fn need_site(a: Args) -> str fails { UsageError } {
+    if a.operand.is_empty() { fail UsageError { detail: "${a.command} needs a site URL, such as https://example.com" } }
+    a.operand.clone()
+}
+
+priv fn run_check_command(a: Args) -> u8 needs { http.Client, std.sys.Stdio } fails { UsageError } {
+    let opts: CheckOptions = CheckOptions {
+        site: need_site(a)?, agent: a.agent.clone(), sitemaps: a.sitemaps.clone(), crawl: a.crawl, limit: a.limit, max_urls: a.max_urls,
+    }
+    let report: Report = run_check(opts)?
+    out(if a.json { render_json(report) } else { render_text(report) })
+    if report.problems.is_empty() { 0 } else { 1 }
+}
+
+/// What `robots --json` prints.
+@derive(Eq, Show, std.Json)
+pub struct RobotsReport {
+    pub url: str,
+    pub status: str,
+    pub agent: str,
+    /// The group that applies, such as `googlebot` or `*`; empty when none does.
+    pub group: str,
+    pub rules: Vec<RuleOut>,
+    pub sitemaps: Vec<str>,
+    pub warnings: Vec<str>,
+    pub paths: Vec<PathVerdict>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RuleOut {
+    pub kind: str,
+    pub pattern: str,
+    pub line: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PathVerdict {
+    pub path: str,
+    pub allowed: bool,
+    /// The deciding rule as `Disallow: /x (line 3)`, empty when no rule matched.
+    pub rule: str,
+}
+
+priv fn rule_text(r: Rule) -> str {
+    let word: str = if r.kind == .Allow { "Allow" } else { "Disallow" }
+    "${word}: ${r.pattern}"
+}
+
+priv fn run_robots_command(a: Args) -> u8 needs { http.Client, std.sys.Stdio } fails { UsageError } {
+    let site_text: str = need_site(a)?
+    let .Some(site) = parse_url(site_text) else { fail UsageError { detail: "not an absolute http(s) URL: ${site_text}" } }
+    let rf: RobotsFetch = fetch_robots(site)
+    let set: AgentRules = rf.robots.rules_for(a.agent)
+    let report: RobotsReport = RobotsReport {
+        url: rf.url.clone(), status: rf.status.clone(), agent: a.agent.clone(), group: set.matched.clone(), rules: [],
+        sitemaps: rf.robots.sitemaps.clone(), warnings: rf.robots.warnings.clone(), paths: [],
+    }
+    for r in set.rules {
+        report.rules.push(RuleOut { kind: if r.kind == .Allow { "allow" } else { "disallow" }, pattern: r.pattern.clone(), line: r.line })
+    }
+    let blocked: u64 = 0
+    for raw in a.paths {
+        // Accept full URLs too; only the path and query matter.
+        let path: str = match parse_url(raw) {
+            .Some(u) => u.path.clone(),
+            .None => if raw.starts_with("/") { raw.clone() } else { "/${raw}" },
+        }
+        let v: Verdict = rf.robots.check(a.agent, path)
+        if !v.allowed { blocked += 1 }
+        let rule: str = match v.rule {
+            .Some(r) => if r.line == 0 { "robots.txt unreachable" } else { "${rule_text(r)} (line ${r.line})" },
+            .None => "",
+        }
+        report.paths.push(PathVerdict { path, allowed: v.allowed, rule })
+    }
+    if a.json {
+        let raw: str = std.json.encode(report)
+        out("${std.json.format_pretty(raw) ?? raw}\n")
+    } else {
+        let t: str = "robots.txt ${report.url}: ${report.status}"
+        if rf.status == "unreachable" { t.push(" (${rf.error}; everything is blocked)") }
+        t.push("\n")
+        let group: str = if report.group.is_empty() { "none (everything allowed)" } else { report.group.clone() }
+        t.push("user agent ${report.agent}, group: ${group}\n")
+        if !set.rules.is_empty() {
+            t.push("\nRules\n")
+            for r in set.rules {
+                if r.line > 0 { t.push("  line ${r.line}: ${rule_text(r)}\n") }
+            }
+        }
+        if !report.sitemaps.is_empty() {
+            t.push("\nSitemaps\n")
+            for s in report.sitemaps { t.push("  ${s}\n") }
+        }
+        if !report.warnings.is_empty() {
+            t.push("\nIgnored lines\n")
+            for w in report.warnings { t.push("  ${w}\n") }
+        }
+        if !report.paths.is_empty() {
+            t.push("\nPaths\n")
+            for p in report.paths {
+                let word: str = if p.allowed { "allowed" } else { "BLOCKED" }
+                let label: str = pad_end(word, 9)
+                let why: str = if p.rule.is_empty() { "" } else { "  ${p.rule}" }
+                t.push("  ${label}${p.path}${why}\n")
+            }
+        }
+        out(t)
+    }
+    if rf.status == "unreachable" || blocked > 0 { 1 } else { 0 }
+}
+
+priv fn run_generate_command(a: Args) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Fs } fails { UsageError } {
+    if !a.operand.is_empty() { fail UsageError { detail: "generate takes --urls FILE or --crawl URL, not `${a.operand}`" } }
+    if a.urls_file.is_empty() == a.crawl_url.is_empty() {
+        fail UsageError { detail: "generate needs exactly one of --urls FILE or --crawl URL" }
+    }
+    let urls: Vec<str> = []
+    let problems: u64 = 0
+    if !a.urls_file.is_empty() {
+        let text: str = read_input(a.urls_file)?
+        let seen: Set<str> = Set.new()
+        let lines: Vec<str> = text.lines()
+        for i in 0..lines.len() {
+            let line: str = lines[i].trim()
+            if line.is_empty() || line.starts_with("#") { continue }
+            match parse_url(line) {
+                .Some(u) => if seen.insert(u.text()) { urls.push(u.text()) },
+                .None => {
+                    std.sys.Stdio.eprintln("line ${i + 1}: not an absolute http(s) URL, skipped: ${line}")
+                    problems += 1
+                },
+            }
+        }
+    } else {
+        let .Some(start) = parse_url(a.crawl_url) else { fail UsageError { detail: "not an absolute http(s) URL: ${a.crawl_url}" } }
+        let rf: RobotsFetch = fetch_robots(start)
+        if rf.status == "unreachable" {
+            std.sys.Stdio.eprintln("robots.txt ${rf.url} is unreachable (${rf.error}), so nothing may be crawled")
+            return 1
+        }
+        let result: CrawlResult = crawl(start, rf.robots, a.agent, a.limit)
+        for p in result.pages {
+            if p.indexable {
+                urls.push(p.url.clone())
+            } else if p.status == 0 || p.status >= 400 {
+                std.sys.Stdio.eprintln("broken link: ${p.url} answered ${if p.status == 0 { "no response" } else { "HTTP ${p.status}" }} (linked from ${p.found_on})")
+                problems += 1
+            }
+        }
+        if result.truncated {
+            std.sys.Stdio.eprintln("stopped at --limit ${a.limit} pages; the sitemap may be incomplete")
+        }
+        if !result.blocked.is_empty() {
+            std.sys.Stdio.eprintln("skipped ${plural(result.blocked.len(), "URL", "URLs")} blocked by robots.txt for ${a.agent}")
+        }
+    }
+    let xml_text: str = render_sitemap(urls)
+    if a.output.is_empty() {
+        out(xml_text)
+    } else {
+        try {
+            std.sys.write_text(a.output, xml_text)?
+        } catch {
+            e => fail UsageError { detail: "could not write ${a.output}: ${e}" },
+        }
+        std.sys.Stdio.eprintln("wrote ${urls.len()} URLs to ${a.output}")
+    }
+    if problems > 0 { 1 } else { 0 }
+}
+
+/// Reads `path`, or stdin for `-`.
+priv fn read_input(path: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { UsageError } {
+    try {
+        if path == "-" {
+            std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        } else {
+            std.sys.Fs.read_text(path)?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail UsageError { detail: "could not read ${path}" },
+        std.Malformed { .. } => fail UsageError { detail: "${path} is not UTF-8 text" },
+    }
+}
