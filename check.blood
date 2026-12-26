@@ -62,18 +62,18 @@ pub struct RobotsFetch {
     pub error: str,
 }
 
-/// Fetches and parses `origin`'s robots.txt. A 4xx means no rules; a 5xx or a network error
-/// means everything is blocked (RFC 9309 section 2.3.1).
+/// Fetches and parses `origin`'s robots.txt, following up to 5 redirects. A 4xx means no rules;
+/// a 5xx, a network error or too many redirects means everything is blocked (RFC 9309 section
+/// 2.3.1).
 pub fn fetch_robots(origin: Url) -> RobotsFetch needs { http.Client } {
     let url: str = "${origin.origin()}/robots.txt"
-    let page: Page = fetch(url)
+    let page: Page = fetch_following(url)
     if page.is_ok() {
         RobotsFetch { url, status: "found", robots: parse_robots(page.body), error: "" }
     } else if page.status >= 400 && page.status <= 499 {
         RobotsFetch { url, status: "missing", robots: robots_allow_all(), error: "" }
     } else {
-        let why: str = if page.status >= 300 && page.status <= 399 { "${page.outcome()} redirect (not followed)" } else { page.outcome() }
-        RobotsFetch { url, status: "unreachable", robots: robots_disallow_all(), error: why }
+        RobotsFetch { url, status: "unreachable", robots: robots_disallow_all(), error: page.outcome() }
     }
 }
 
@@ -83,7 +83,7 @@ priv fn problem(mut report: Report, kind: str, url: str, detail: str) {
 
 /// Reads one sitemap file, recording it in the report. Returns its document if it parsed.
 priv fn read_sitemap(mut report: Report, url: str) -> Option<SitemapDoc> needs { http.Client } {
-    let page: Page = fetch(url)
+    let page: Page = fetch_following(url)
     if !page.is_ok() {
         report.sitemaps.push(SitemapSummary { url: url.clone(), kind: "error", entries: 0 })
         problem(mut report, "sitemap_unreachable", url, page.outcome())

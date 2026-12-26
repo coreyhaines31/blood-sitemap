@@ -176,6 +176,24 @@ test "a missing robots.txt allows everything and an unreachable one blocks every
     }
 }
 
+test "check follows redirects for robots.txt and sitemap files" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty, std.sys.MemFs } {
+        let s: FixtureSite = fixture_site()
+        fixture_add_with(mut s, "/robots.txt", "301 Moved Permanently", "text/plain", "Location: {{base}}/live/robots.txt", "")
+        fixture_add(mut s, "/live/robots.txt", "200 OK", "text/plain", "User-agent: *\nDisallow: /tmp/\nSitemap: {{base}}/sitemap.xml\n")
+        fixture_add_with(mut s, "/sitemap.xml", "302 Found", "text/plain", "Location: {{base}}/live/sitemap.xml", "")
+        fixture_xml(mut s, "/live/sitemap.xml", "<urlset><url><loc>{{base}}/</loc></url><url><loc>{{base}}/tmp/x</loc></url></urlset>")
+        fixture_html(mut s, "/", "home")
+        let got: CliRun = run_cli_against(s, ["check", "{{base}}", "--json"])?
+        let r: Report = std.json.decode<Report>(got.out)?
+        assert r.robots_status == "found"
+        assert r.sitemaps == [SitemapSummary { url: "${got.base}/sitemap.xml", kind: "urlset", entries: 2 }]
+        assert kinds_of(r) == ["url_blocked ${got.base}/tmp/x"]
+        assert got.code == 1
+    }
+}
+
 test "check reads only the sitemaps given with --sitemap and caps fetches with --max-urls" {
     if std.perf.steps() != 0u64 { return }
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty, std.sys.MemFs } {

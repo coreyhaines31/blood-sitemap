@@ -34,9 +34,20 @@ pub fn Page.outcome(p: Page) -> str {
     if p.status == 0 { p.error.clone() } else { "HTTP ${p.status}" }
 }
 
-/// GETs `url` without following redirects. Network failures come back as a `Page` with
-/// status 0 rather than failing, so one bad URL never stops a run.
+/// GETs `url` without following redirects, so a redirecting sitemap URL shows up as one.
+/// Network failures come back as a `Page` with status 0 rather than failing, so one bad URL
+/// never stops a run.
 pub fn fetch(url: str) -> Page needs { http.Client } {
+    fetch_with(url, false)
+}
+
+/// GETs `url`, following up to 5 redirects, as RFC 9309 asks for robots.txt. Used for
+/// robots.txt and sitemap files.
+pub fn fetch_following(url: str) -> Page needs { http.Client } {
+    fetch_with(url, true)
+}
+
+priv fn fetch_with(url: str, follow: bool) -> Page needs { http.Client } {
     let page: Page = Page { url: url.clone(), status: 0, error: "", content_type: "", location: "", x_robots_tag: "", body: "" }
     let req: http.ClientRequest = try {
         http.ClientRequest.get(url)
@@ -49,7 +60,12 @@ pub fn fetch(url: str) -> Page needs { http.Client } {
             return page
         },
     }
-    match (try http.Client.execute(req)) {
+    let got: Result<http.ClientResponse, http.ClientError> = if follow {
+        try http.execute_with_redirects(req, http.RedirectConfig { max_redirects: 5u32 })
+    } else {
+        try http.Client.execute(req)
+    }
+    match got {
         .Ok(resp) => {
             page.status = resp.status
             page.content_type = resp.header("Content-Type") ?? ""
