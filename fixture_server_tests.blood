@@ -8,6 +8,8 @@ priv struct FixtureRoute {
     path: str,
     status: str,
     content_type: str,
+    /// Extra header lines, each ending in `\r\n`, such as a `Location`.
+    headers: str,
     body: str,
 }
 
@@ -21,7 +23,23 @@ priv fn fixture_site() -> FixtureSite {
 }
 
 priv fn fixture_add(mut site: FixtureSite, path: str, status: str, content_type: str, body: str) {
-    site.routes.push(FixtureRoute { path: path.clone(), status: status.clone(), content_type: content_type.clone(), body: body.clone() })
+    fixture_add_with(mut site, path, status, content_type, "", body)
+}
+
+/// Like `fixture_add`, with one extra header written as `Name: value`. A later route for the
+/// same path replaces the earlier one.
+priv fn fixture_add_with(mut site: FixtureSite, path: str, status: str, content_type: str, header: str, body: str) {
+    site.routes.retain { r => r.path != path }
+    let headers: str = if header.is_empty() { "" } else { "${header}\r\n" }
+    site.routes.push(FixtureRoute { path: path.clone(), status: status.clone(), content_type: content_type.clone(), headers, body: body.clone() })
+}
+
+priv fn fixture_html(mut site: FixtureSite, path: str, body: str) {
+    fixture_add(mut site, path, "200 OK", "text/html; charset=utf-8", body)
+}
+
+priv fn fixture_xml(mut site: FixtureSite, path: str, body: str) {
+    fixture_add(mut site, path, "200 OK", "application/xml", body)
 }
 
 /// The request target of a request head such as `GET /a?b HTTP/1.1`.
@@ -35,8 +53,10 @@ priv fn fixture_reply(site: FixtureSite, head: str, port: u16) -> str {
     let target: str = fixture_target(head)
     for r in site.routes {
         if r.path == target {
-            let body: str = r.body.replace("{{base}}", "http://127.0.0.1:${port}")
-            return "HTTP/1.1 ${r.status}\r\nContent-Type: ${r.content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+            let base: str = "http://127.0.0.1:${port}"
+            let body: str = r.body.replace("{{base}}", base)
+            let headers: str = r.headers.replace("{{base}}", base)
+            return "HTTP/1.1 ${r.status}\r\nContent-Type: ${r.content_type}\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
         }
     }
     let body: str = "not found"
@@ -121,6 +141,40 @@ priv fn fixture_serve(listener: std.os.Fd, site: FixtureSite, stop: std.sync.Ato
         } else {
             evs.clear()
             let _ = try std.sys.Poll.wait(mut lp, mut evs, Option.Some(10_000_000u64))
+        }
+    }
+}
+
+/// What one run of the command line printed and returned.
+priv struct CliRun {
+    code: u8,
+    out: str,
+    err: str,
+    /// `http://127.0.0.1:PORT` of the fixture server for this run.
+    base: str,
+}
+
+/// Starts `site` on an ephemeral 127.0.0.1 port, runs the command line `args` against it (with
+/// `{{base}}` replaced by the server's base URL) and stops the server.
+priv fn run_cli_against(site: FixtureSite, args: Vec<str>) -> CliRun
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs }
+    fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 32 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let base: str = "http://127.0.0.1:${port}"
+    let argv: Vec<str> = []
+    for a in args { argv.push(a.replace("{{base}}", base)) }
+    let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+    scope {
+        let srv: std.tasks.Task<(), std.tasks.NoError> = fork { fixture_serve(listener, site, stop) }
+        defer {
+            stop.store(1u32, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+        }
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.sys.Stdio.Capture } {
+            let code: u8 = run(argv)
+            CliRun { code, out: std.sys.Stdio.Capture.stdout_text() ?? "<not utf-8>", err: std.sys.Stdio.Capture.stderr_text() ?? "<not utf-8>", base: base.clone() }
         }
     }
 }
