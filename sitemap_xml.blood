@@ -1,0 +1,128 @@
+/// sitemap.xml reading and writing (https://www.sitemaps.org/protocol.html): a `<urlset>` of
+/// page URLs or a `<sitemapindex>` of child sitemap URLs.
+namespace sitemap
+
+@derive(Eq, Show, Copy)
+pub enum SitemapKind {
+    UrlSet,
+    Index,
+}
+
+/// The `<loc>` values of one sitemap file, in document order.
+@derive(Eq, Show)
+pub struct SitemapDoc {
+    pub kind: SitemapKind,
+    pub locs: Vec<str>,
+}
+
+/// Why a sitemap could not be read.
+@derive(Eq, Show)
+pub struct SitemapError {
+    pub detail: str,
+}
+
+priv fn bytes_text(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
+
+/// Reads the `<loc>` of every `<url>` in a `<urlset>`, or of every `<sitemap>` in a
+/// `<sitemapindex>`. Extension elements such as `<image:loc>` are skipped.
+pub fn parse_sitemap(text: str) -> SitemapDoc fails { SitemapError } {
+    let s: xml.Scanner = xml.Scanner.new()
+    s.push(std.bytes.of_str(text))
+    s.finish()
+    let kind: Option<SitemapKind> = .None
+    let locs: Vec<str> = []
+    // Qualified names of the open elements, outermost first.
+    let open: Vec<str> = []
+    let in_loc: bool = false
+    let loc: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let step: xml.Step = try {
+            s.next()?
+        } catch {
+            e => fail SitemapError { detail: "not well-formed XML (${e})" },
+        }
+        let .Token { token } = step else { break }
+        let buf: [u8] = s.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                let name: str = bytes_text(token.qualified(buf))
+                if kind is .None {
+                    let local: str = bytes_text(token.local(buf))
+                    kind = if local == "urlset" {
+                        .Some(SitemapKind.UrlSet)
+                    } else if local == "sitemapindex" {
+                        .Some(SitemapKind.Index)
+                    } else {
+                        fail SitemapError { detail: "root element is <${name}>, not <urlset> or <sitemapindex>" }
+                    }
+                }
+                let parent: str = if open.is_empty() { "" } else { open[open.len() - 1].clone() }
+                let entry: str = if kind == .Some(SitemapKind.Index) { "sitemap" } else { "url" }
+                if token.kind == .StartTag {
+                    if name == "loc" && parent == entry && open.len() == 2 {
+                        in_loc = true
+                        loc.clear()
+                    }
+                    open.push(name)
+                }
+            },
+            .EndTag => {
+                if in_loc {
+                    let value: str = xml.decode(loc.view_of()).trim()
+                    if !value.is_empty() { locs.push(value) }
+                    in_loc = false
+                }
+                if !open.is_empty() { open.truncate(open.len() - 1) }
+            },
+            .Text => if in_loc { loc.push_bytes(buf[token.start..token.end]) },
+            .Cdata => if in_loc {
+                // CDATA is literal, so escape it for the decode at the end tag.
+                let raw: str = bytes_text(token.content(buf))
+                loc.push_str(raw.replace("&", "&amp;"))
+            },
+            _ => (),
+        }
+    }
+    let .Some(k) = kind else { fail SitemapError { detail: "no <urlset> or <sitemapindex> element" } }
+    SitemapDoc { kind: k, locs }
+}
+
+/// Escapes the five XML special characters, as the sitemap protocol asks for in `<loc>`.
+pub fn xml_escape(s: str) -> str {
+    let out: str = ""
+    // Every special character is ASCII, so the runs between them end on character boundaries.
+    let run: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let entity: str = if b == '&' {
+            "&amp;"
+        } else if b == '<' {
+            "&lt;"
+        } else if b == '>' {
+            "&gt;"
+        } else if b == '"' {
+            "&quot;"
+        } else if b == '\'' {
+            "&apos;"
+        } else {
+            continue
+        }
+        out.push(s[run..i])
+        out.push(entity)
+        run = i + 1
+    }
+    out.push(s[run..])
+    out
+}
+
+/// A `<urlset>` sitemap listing `urls` in order.
+pub fn render_sitemap(urls: Vec<str>) -> str {
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    for u in urls {
+        out.push("  <url><loc>${xml_escape(u)}</loc></url>\n")
+    }
+    out.push("</urlset>\n")
+    out
+}
