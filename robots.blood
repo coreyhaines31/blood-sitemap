@@ -1,0 +1,219 @@
+/// robots.txt parsing and matching, following RFC 9309: groups of `User-agent` lines with their
+/// `Allow` and `Disallow` rules, `Sitemap` lines, `*` and `$` in patterns, the longest matching
+/// rule wins and `Allow` wins a tie.
+namespace sitemap
+
+@derive(Eq, Show, Copy)
+pub enum RuleKind {
+    Allow,
+    Disallow,
+}
+
+/// One `Allow` or `Disallow` line.
+@derive(Eq, Show)
+pub struct Rule {
+    pub kind: RuleKind,
+    pub pattern: str,
+    /// The 1-based line number in robots.txt.
+    pub line: u64,
+}
+
+/// One group: the user agents it names and the rules that apply to them.
+@derive(Eq, Show)
+pub struct Group {
+    pub agents: Vec<str>,
+    pub rules: Vec<Rule>,
+}
+
+/// A parsed robots.txt.
+@derive(Eq, Show)
+pub struct Robots {
+    pub groups: Vec<Group>,
+    /// `Sitemap:` URLs, in file order.
+    pub sitemaps: Vec<str>,
+    /// Lines that were ignored, with the reason.
+    pub warnings: Vec<str>,
+}
+
+/// The rules that apply to one user agent.
+@derive(Eq, Show)
+pub struct AgentRules {
+    /// The group name that matched, such as `googlebot` or `*`, or empty when no group did.
+    pub matched: str,
+    pub rules: Vec<Rule>,
+}
+
+/// Whether one path may be crawled, and the rule that decided it.
+@derive(Eq, Show)
+pub struct Verdict {
+    pub allowed: bool,
+    pub rule: Option<Rule>,
+}
+
+/// The product token of a user agent, lowercased: `Googlebot/2.1` becomes `googlebot`.
+pub fn agent_token(agent: str) -> str {
+    let t: str = agent.trim()
+    if t == "*" { return "*" }
+    let out: str = ""
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        if b < 128 && (std.text.is_ascii_alpha(b) || b == '-' || b == '_') {
+            out.push_byte(std.text.ascii_lower(b))
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// A robots.txt that allows everything, as when the file is missing (a 4xx answer).
+pub fn robots_allow_all() -> Robots {
+    Robots { groups: [], sitemaps: [], warnings: [] }
+}
+
+/// A robots.txt that blocks everything, as when it can't be fetched (a 5xx answer or a network
+/// error). RFC 9309 section 2.3.1.4 tells crawlers to assume this.
+pub fn robots_disallow_all() -> Robots {
+    let rule: Rule = Rule { kind: .Disallow, pattern: "/", line: 0 }
+    Robots { groups: [Group { agents: ["*"], rules: [rule] }], sitemaps: [], warnings: [] }
+}
+
+/// Parses robots.txt text. It never fails: lines it can't use become warnings.
+pub fn parse_robots(text: str) -> Robots {
+    let robots: Robots = robots_allow_all()
+    let agents: Vec<str> = []
+    let rules: Vec<Rule> = []
+    // True once the current group has a rule, so the next User-agent line starts a new group.
+    let in_rules: bool = false
+    let lines: Vec<str> = text.lines()
+    for i in 0..lines.len() {
+        let n: u64 = i + 1
+        let raw: str = lines[i].clone()
+        let line: str = match index_of(raw, "#") {
+            .Some(at) => raw[0..at].trim(),
+            .None => raw.trim(),
+        }
+        // A UTF-8 byte order mark may start the file.
+        if n == 1 && line.starts_with("\u{feff}") { line = line[3..].trim() }
+        if line.is_empty() { continue }
+        let .Some(colon) = index_of(line, ":") else {
+            robots.warnings.push("line $n: no `field: value`, ignored")
+            continue
+        }
+        let field: str = std.text.ascii_lower_str(line[0..colon].trim()).clone()
+        let value: str = line[(colon + 1)..].trim()
+        if field == "user-agent" {
+            if in_rules {
+                robots.groups.push(Group { agents: std.mem.take(mut agents), rules: std.mem.take(mut rules) })
+                in_rules = false
+            }
+            let token: str = agent_token(value)
+            if token.is_empty() {
+                robots.warnings.push("line $n: empty user-agent, ignored")
+            } else {
+                agents.push(token)
+            }
+        } else if field == "allow" || field == "disallow" {
+            if agents.is_empty() {
+                robots.warnings.push("line $n: `${field}` before any user-agent, ignored")
+                continue
+            }
+            in_rules = true
+            // An empty pattern matches nothing (RFC 9309 section 2.2.2).
+            if value.is_empty() { continue }
+            let kind: RuleKind = if field == "allow" { .Allow } else { .Disallow }
+            rules.push(Rule { kind, pattern: value, line: n })
+        } else if field == "sitemap" {
+            if value.is_empty() {
+                robots.warnings.push("line $n: empty sitemap, ignored")
+            } else {
+                robots.sitemaps.push(value)
+            }
+        } else if field == "crawl-delay" || field == "host" || field == "clean-param" {
+            // Nonstandard but common; they don't change what is allowed.
+        } else {
+            robots.warnings.push("line $n: unknown field `${field}`, ignored")
+        }
+    }
+    if !agents.is_empty() {
+        robots.groups.push(Group { agents: move agents, rules: move rules })
+    }
+    robots
+}
+
+/// The rules for `agent`: every group naming its product token, merged, or else every `*`
+/// group. An agent no group names, with no `*` group, has no rules and may crawl everything.
+pub fn Robots.rules_for(r: Robots, agent: str) -> AgentRules {
+    let token: str = agent_token(agent)
+    let found: AgentRules = collect_rules(r, token)
+    if !found.matched.is_empty() || token == "*" { return found }
+    collect_rules(r, "*")
+}
+
+priv fn collect_rules(r: Robots, token: str) -> AgentRules {
+    let out: AgentRules = AgentRules { matched: "", rules: [] }
+    for g in r.groups {
+        if g.agents.contains(token) {
+            out.matched = token.clone()
+            for rule in g.rules {
+                out.rules.push(rule.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Whether `agent` may crawl `path` (the URL path with its query, starting with `/`).
+pub fn Robots.check(r: Robots, agent: str, path: str) -> Verdict {
+    if path == "/robots.txt" { return Verdict { allowed: true, rule: .None } }
+    let set: AgentRules = r.rules_for(agent)
+    let best: Option<Rule> = .None
+    let best_len: u64 = 0
+    for rule in set.rules {
+        if !pattern_matches(rule.pattern, path) { continue }
+        let len: u64 = rule.pattern.len()
+        let wins: bool = match best {
+            .None => true,
+            .Some(b) => len > best_len || (len == best_len && rule.kind == .Allow && b.kind == .Disallow),
+        }
+        if wins {
+            best = .Some(rule.clone())
+            best_len = len
+        }
+    }
+    match best {
+        .None => Verdict { allowed: true, rule: .None },
+        .Some(b) => Verdict { allowed: b.kind == .Allow, rule: .Some(b) },
+    }
+}
+
+/// Whether robots.txt `pattern` matches the start of `path`. `*` matches any run of bytes and a
+/// final `$` anchors the end.
+pub fn pattern_matches(pattern: str, path: str) -> bool {
+    let anchored: bool = pattern.ends_with("$")
+    let pat: str = if anchored { pattern[0..(pattern.len() - 1)].clone() } else { pattern.clone() }
+    // Classic wildcard matching with one backtrack point for the last `*`.
+    let p: u64 = 0
+    let s: u64 = 0
+    let star: Option<u64> = .None
+    let star_s: u64 = 0
+    loop {
+        if p == pat.len() && (!anchored || s == path.len()) { return true }
+        if p < pat.len() && pat.byte(p) == '*' {
+            star = .Some(p)
+            star_s = s
+            p += 1
+            continue
+        }
+        if p < pat.len() && s < path.len() && pat.byte(p) == path.byte(s) {
+            p += 1
+            s += 1
+            continue
+        }
+        let .Some(sp) = star else { return false }
+        if star_s >= path.len() { return false }
+        star_s += 1
+        s = star_s
+        p = sp + 1
+    }
+}
