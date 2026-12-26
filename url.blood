@@ -1,0 +1,157 @@
+/// Absolute http(s) URLs: parsing, normalizing for comparison, and resolving links against a page.
+namespace sitemap
+
+/// An absolute `http` or `https` URL. `host` is lowercase, `port` is explicit (80 or 443 when the
+/// text left it out) and `path` starts with `/` and keeps the query but never the fragment.
+@derive(Eq, Show)
+pub struct Url {
+    pub scheme: str,
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+}
+
+priv fn default_port(scheme: str) -> u16 {
+    if scheme == "https" { 443u16 } else { 80u16 }
+}
+
+/// `scheme://host[:port]`, leaving out the scheme's default port.
+pub fn Url.origin(u: Url) -> str {
+    if u.port == default_port(u.scheme) {
+        "${u.scheme}://${u.host}"
+    } else {
+        "${u.scheme}://${u.host}:${u.port}"
+    }
+}
+
+/// The normalized text of `u`, which two equal URLs share.
+pub fn Url.text(u: Url) -> str {
+    "${u.origin()}${u.path}"
+}
+
+/// The path without its query, such as `/blog/` for `/blog/?page=2`.
+pub fn Url.path_only(u: Url) -> str {
+    match index_of(u.path, "?") {
+        .Some(at) => u.path[0..at].clone(),
+        .None => u.path.clone(),
+    }
+}
+
+/// Whether `a` and `b` share scheme, host and port.
+pub fn same_origin(a: Url, b: Url) -> bool {
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
+/// Where `needle` first appears in `s`, if it does.
+pub fn index_of(s: str, needle: str) -> Option<u64> {
+    (try s.find(needle)).ok()
+}
+
+/// Drops `#fragment` from `text`.
+priv fn strip_fragment(text: str) -> str {
+    match index_of(text, "#") {
+        .Some(at) => text[0..at].clone(),
+        .None => text.clone(),
+    }
+}
+
+/// Parses an absolute `http://` or `https://` URL, or returns `None` for anything else.
+pub fn parse_url(text: str) -> Option<Url> {
+    let t: str = strip_fragment(text.trim())
+    let sep: u64 = t.find("://") ?? return .None
+    let scheme: str = std.text.ascii_lower_str(t[0..sep].clone()).clone()
+    if scheme != "http" && scheme != "https" { return .None }
+    let rest: str = t[(sep + 3)..]
+    let end: u64 = authority_end(rest)
+    let authority: str = rest[0..end]
+    let tail: str = rest[end..]
+    // Userinfo (`user@host`) is refused: sitemap and crawl URLs never need it.
+    if authority.contains("@") || authority.is_empty() { return .None }
+    let colon: u64 = (try authority.rfind(":")).ok() ?? authority.len()
+    let host: str = authority[0..colon].clone()
+    let port: u16 = default_port(scheme)
+    if colon + 1 < authority.len() {
+        let n: u64 = std.num.parse_u64(authority[(colon + 1)..]) ?? return .None
+        if n == 0 || n > 65535 { return .None }
+        port = n.to_u16()
+    }
+    if host.is_empty() { return .None }
+    let path: str = if tail.is_empty() {
+        "/"
+    } else if tail.starts_with("?") {
+        "/${tail}"
+    } else {
+        tail.clone()
+    }
+    .Some(Url { scheme, host: std.text.ascii_lower_str(host).clone(), port, path: remove_dot_segments(path) })
+}
+
+/// Where the authority of `rest` (the text after `://`) ends.
+priv fn authority_end(rest: str) -> u64 {
+    let end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    end
+}
+
+/// Resolves `.` and `..` segments in the path part of `path` (RFC 3986 section 5.2.4), keeping
+/// the query untouched.
+priv fn remove_dot_segments(path: str) -> str {
+    let (only, query): (str, str) = match index_of(path, "?") {
+        .Some(at) => (path[0..at].clone(), path[at..].clone()),
+        .None => (path.clone(), ""),
+    }
+    if !only.contains("/.") { return path.clone() }
+    let out: Vec<str> = []
+    let parts: Vec<str> = only.split("/")
+    let last: u64 = parts.len() - 1
+    for i in 0..parts.len() {
+        let seg: str = parts[i].clone()
+        if i == 0 { continue }
+        if seg == "." {
+            if i == last { out.push("") }
+        } else if seg == ".." {
+            if !out.is_empty() { out.truncate(out.len() - 1) }
+            if i == last { out.push("") }
+        } else {
+            out.push(seg)
+        }
+    }
+    let joined: str = "/${std.text.join(out, "/")}"
+    "${joined}${query}"
+}
+
+/// Whether `href` starts with a URI scheme such as `mailto:` or `https:`.
+priv fn has_scheme(href: str) -> bool {
+    for i in 0..href.len() {
+        let b: u8 = href.byte(i)
+        if b == ':' { return i > 0 }
+        let ok: bool = std.text.is_ascii_alpha(b) || (i > 0 && (std.text.is_ascii_digit(b) || b == '+' || b == '-' || b == '.'))
+        if !ok { return false }
+    }
+    false
+}
+
+/// Resolves a link found on page `base` to an absolute URL, or returns `None` for links that
+/// are not http(s), such as `mailto:` or `javascript:`.
+pub fn resolve(base: Url, href: str) -> Option<Url> {
+    let h: str = strip_fragment(href.trim())
+    if has_scheme(h) { return parse_url(h) }
+    if h.starts_with("//") { return parse_url("${base.scheme}:${h}") }
+    if h.is_empty() { return .Some(base.clone()) }
+    let path: str = if h.starts_with("/") {
+        h
+    } else if h.starts_with("?") {
+        "${base.path_only()}${h}"
+    } else {
+        let dir: str = base.path_only()
+        let cut: u64 = dir.rfind("/") ?? 0
+        "${dir[0..(cut + 1)]}${h}"
+    }
+    parse_url("${base.origin()}${path}")
+}
