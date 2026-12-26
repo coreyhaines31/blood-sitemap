@@ -1,0 +1,150 @@
+/// A tiny HTTP/1.1 server for tests: it answers each request on 127.0.0.1 from a fixed table of
+/// routes, one request per connection, until `stop` is set. The tests start it on an ephemeral
+/// port so nothing touches the public internet.
+namespace sitemap
+
+/// One canned answer: the status line, content type and body for a path.
+priv struct FixtureRoute {
+    path: str,
+    status: str,
+    content_type: str,
+    body: str,
+}
+
+/// The routes a fixture site answers, in match order.
+priv struct FixtureSite {
+    routes: Vec<FixtureRoute>,
+}
+
+priv fn fixture_site() -> FixtureSite {
+    FixtureSite { routes: [] }
+}
+
+priv fn fixture_add(mut site: FixtureSite, path: str, status: str, content_type: str, body: str) {
+    site.routes.push(FixtureRoute { path: path.clone(), status: status.clone(), content_type: content_type.clone(), body: body.clone() })
+}
+
+/// The request target of a request head such as `GET /a?b HTTP/1.1`.
+priv fn fixture_target(head: str) -> str {
+    let first: str = head.lines().get_cloned(0) ?? ""
+    let parts: Vec<str> = first.split(" ")
+    parts.get_cloned(1) ?? "/"
+}
+
+priv fn fixture_reply(site: FixtureSite, head: str, port: u16) -> str {
+    let target: str = fixture_target(head)
+    for r in site.routes {
+        if r.path == target {
+            let body: str = r.body.replace("{{base}}", "http://127.0.0.1:${port}")
+            return "HTTP/1.1 ${r.status}\r\nContent-Type: ${r.content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        }
+    }
+    let body: str = "not found"
+    "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+/// Reads until the end of the request head, or gives up after `timeout_ns`.
+priv fn fixture_read_head(peer: std.os.Fd, timeout_ns: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(peer, true)
+    let p: std.sys.Poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return "" }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    try {
+        std.sys.Poll.register_fd(mut p, peer.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let evs: Vec<std.sys.PollEvent> = []
+    loop {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(peer, mut buf, 4096u64)
+        let s: str = buf.view_of().to_str() ?? ""
+        if s.contains("\r\n\r\n") { return s }
+        match got {
+            .Ok(0u64) => return s,
+            .Ok(_) => continue,
+            .Err(io) => if !(io.kind is std.sys.IoKind.WouldBlock) { return s },
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { return s }
+        evs.clear()
+        let _ = try std.sys.Poll.wait(mut p, mut evs, Option.Some(deadline - now))
+    }
+}
+
+/// Writes all of `text` to `peer`, waiting for the socket to drain when it is full.
+priv fn fixture_send(peer: std.os.Fd, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    let p: std.sys.Poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    try {
+        std.sys.Poll.register_fd(mut p, peer.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let deadline: u64 = std.sys.Clock.now() + 3_000_000_000u64
+    let evs: Vec<std.sys.PollEvent> = []
+    let sent: u64 = 0u64
+    while sent < tx.len() {
+        match (try std.sys.Net.send_from(peer, tx, sent)) {
+            .Ok(0u64) => break,
+            .Ok(n) => { sent += n },
+            .Err(io) => {
+                if !(io.kind is std.sys.IoKind.WouldBlock) { break }
+                let now: u64 = std.sys.Clock.now()
+                if now >= deadline { break }
+                evs.clear()
+                let _ = try std.sys.Poll.wait(mut p, mut evs, Option.Some(deadline - now))
+            },
+        }
+    }
+}
+
+/// Serves `site` on `listener` until `stop` is set.
+priv fn fixture_serve(listener: std.os.Fd, site: FixtureSite, stop: std.sync.Atomic<u32>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let port: u16 = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => return }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let lp: std.sys.Poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
+    defer { let _ = try std.sys.Poll.close(mut lp) }
+    try {
+        std.sys.Poll.register_fd(mut lp, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let evs: Vec<std.sys.PollEvent> = []
+    while stop.load(std.sync.Ordering.Acquire) == 0u32 {
+        let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => Option.None }
+        if move acc is .Some(peer) {
+            let head: str = fixture_read_head(peer, 3_000_000_000u64)
+            fixture_send(peer, fixture_reply(site, head, port))
+            std.sys.Net.close_quiet(move peer)
+        } else {
+            evs.clear()
+            let _ = try std.sys.Poll.wait(mut lp, mut evs, Option.Some(10_000_000u64))
+        }
+    }
+}
+
+test "the fixture server answers a request over a real socket" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let site: FixtureSite = fixture_site()
+        fixture_add(mut site, "/hello", "200 OK", "text/plain", "hi from {{base}}")
+        let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+        let got: str = scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork { fixture_serve(listener, site, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                let resp: http.ClientResponse = http.Client.get("http://127.0.0.1:${port}/hello")?
+                "${resp.status} ${resp.text()?}"
+            }
+        }
+        assert got == "200 hi from http://127.0.0.1:${port}"
+    }
+}
