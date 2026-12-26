@@ -177,7 +177,7 @@ The end-to-end tests in `cli_tests.blood` start a small HTTP server on an epheme
 
 ## Related
 
-This tool reports problems but doesn't fix them. If you'd rather have the SEO work done for you once it does, [Marketing Skills](https://marketing-skills.com) by Corey Haines includes SEO skills for agents.
+This tool reports problems but doesn't fix them. If you'd rather have the SEO work done for you once it does, [Marketing Skills](https://marketing-skills.com) by Corey Haines includes SEO skills for agents. [Magister](https://magistermarketing.com/) is a marketing agent platform that gives AI agents marketing context and tools.
 
 ## License
 
