@@ -25,11 +25,12 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 # Build the binary
 git clone https://github.com/coreyhaines31/blood-sitemap && cd blood-sitemap
+blood pkg fetch
 blood build sitemap.main -o blood-sitemap
 ./blood-sitemap --help
 ```
 
-The first build fetches Blood's own `http` and `xml` packages at the pinned release, as locked in `package.lock`.
+`blood pkg fetch` downloads Blood's own `http` and `xml` packages at the pinned release and verifies them against `package.lock`.
 
 ## Run
 
