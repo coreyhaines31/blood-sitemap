@@ -1,0 +1,130 @@
+/// Just enough HTML scanning for a crawler: link targets, the `<base>` URL, and whether the page
+/// asks not to be indexed. It is a tag scanner, not a full HTML parser.
+namespace sitemap
+
+/// What the crawler needs from one HTML page.
+@derive(Eq, Show)
+pub struct PageInfo {
+    /// `href` of every `<a>` and `<area>`, in document order, before resolving.
+    pub links: Vec<str>,
+    /// `href` of the first `<base>`, if any.
+    pub base: Option<str>,
+    /// A `<meta name="robots">` (or `googlebot`) with `noindex` or `none`.
+    pub noindex: bool,
+}
+
+/// One attribute of a tag. Names are lowercase; values are entity-decoded.
+priv struct Attr {
+    name: str,
+    value: str,
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c
+}
+
+/// Where the next `needle` (ASCII, compared case-insensitively) starts at or after `from`,
+/// or `s.len()` if there is none.
+priv fn find_fold(s: str, needle: str, from: u64) -> u64 {
+    (try std.text.find_fold_from(s, needle, from)).ok() ?? s.len()
+}
+
+/// Reads the attributes of the tag whose name ends at `at`; returns them and the index just
+/// past the closing `>`.
+priv fn read_attrs(s: str, start: u64) -> (Vec<Attr>, u64) {
+    let attrs: Vec<Attr> = []
+    let i: u64 = start
+    let n: u64 = s.len()
+    loop {
+        while i < n && (is_space(s.byte(i)) || s.byte(i) == '/') { i += 1 }
+        if i >= n { return (attrs, n) }
+        if s.byte(i) == '>' { return (attrs, i + 1) }
+        let name_start: u64 = i
+        while i < n && !is_space(s.byte(i)) && s.byte(i) != '=' && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+        let name: str = std.text.ascii_lower_str(s[name_start..i].clone()).clone()
+        while i < n && is_space(s.byte(i)) { i += 1 }
+        let value: str = ""
+        if i < n && s.byte(i) == '=' {
+            i += 1
+            while i < n && is_space(s.byte(i)) { i += 1 }
+            if i < n && (s.byte(i) == '"' || s.byte(i) == '\'') {
+                let q: u8 = s.byte(i)
+                let v_start: u64 = i + 1
+                i = v_start
+                while i < n && s.byte(i) != q { i += 1 }
+                value = s[v_start..i].clone()
+                if i < n { i += 1 }
+            } else {
+                let v_start: u64 = i
+                while i < n && !is_space(s.byte(i)) && s.byte(i) != '>' { i += 1 }
+                value = s[v_start..i].clone()
+            }
+        }
+        attrs.push(Attr { name, value: xml.decode(std.bytes.of_str(value)) })
+    }
+}
+
+priv fn attr_value(attrs: Vec<Attr>, name: str) -> Option<str> {
+    for a in attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+/// Whether a robots meta or `X-Robots-Tag` value forbids indexing.
+pub fn robots_directive_noindex(value: str) -> bool {
+    for part in std.text.ascii_lower_str(value).split(",") {
+        let d: str = part.trim()
+        // `X-Robots-Tag: googlebot: noindex` names an agent first; any agent counts here.
+        let word: str = match (try std.text.rsplit_once(d, ":")) {
+            .Ok(pair) => pair.after.trim(),
+            .Err(_) => d.clone(),
+        }
+        if word == "noindex" || word == "none" { return true }
+    }
+    false
+}
+
+/// Scans `html` for links, `<base>` and robots meta tags. Comments, `<script>` and `<style>`
+/// bodies are skipped.
+pub fn scan_html(html: str) -> PageInfo {
+    let info: PageInfo = PageInfo { links: [], base: .None, noindex: false }
+    let n: u64 = html.len()
+    let i: u64 = 0
+    while i < n {
+        let lt: u64 = (try html.find_from("<", i)).ok() ?? n
+        if lt + 1 >= n { break }
+        if std.text.matches_at(html, lt, "<!--") {
+            let end: u64 = find_fold(html, "-->", lt + 4)
+            i = std.num.min<u64>(end + 3, n)
+            continue
+        }
+        let name_start: u64 = lt + 1
+        let j: u64 = name_start
+        while j < n && std.text.is_ascii_alnum(html.byte(j)) { j += 1 }
+        if j == name_start {
+            // `</a>`, `<!DOCTYPE>`, `<?xml?>` or a stray `<`.
+            i = lt + 1
+            continue
+        }
+        let tag: str = std.text.ascii_lower_str(html[name_start..j].clone()).clone()
+        let (attrs, after): (Vec<Attr>, u64) = read_attrs(html, j)
+        i = after
+        if tag == "a" || tag == "area" {
+            if attr_value(attrs, "href") is .Some(h) { info.links.push(h) }
+        } else if tag == "base" {
+            if info.base is .None {
+                if attr_value(attrs, "href") is .Some(h) { info.base = .Some(h) }
+            }
+        } else if tag == "meta" {
+            let who: str = std.text.ascii_lower_str(attr_value(attrs, "name") ?? "").clone()
+            if who == "robots" || who == "googlebot" {
+                if robots_directive_noindex(attr_value(attrs, "content") ?? "") { info.noindex = true }
+            }
+        } else if tag == "script" || tag == "style" {
+            let end: u64 = find_fold(html, "</${tag}", i)
+            i = end
+        }
+    }
+    info
+}
